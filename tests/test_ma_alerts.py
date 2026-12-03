@@ -22,8 +22,11 @@ from config.config import MaAlertConfig
 from db_security import safe_save_to_sqlite, table_name_for
 from instruments import equity_instrument
 from tests.ma_fixtures import (
+    BARS_PER_DAY_5M,
     daily_frame,
+    frame_from_closes,
     intraday_frame,
+    intraday_index,
     trending_intraday_frame,
 )
 
@@ -231,7 +234,13 @@ def test_sc002_cross_below_triggers_each_line_once(env):
 
 
 def test_sc003_persisting_below_does_not_realert(env):
-    """SC-003：穿越後持續低於均線，**僅第一次**發出，後續不再發送。"""
+    """
+    SC-003：穿越後持續低於均線，**僅第一次**發出，後續不再發送。
+
+    "stay_below"（兩日）＝前一日全程在上、當日開盤即跳空跌破並持續低於。
+    2026-12 之前本測試斷言首輪也是 0 則——那是把輪詢盲點寫成了規格：
+    只比最後兩根時，開盤那根的跌破在之後的每一輪都看不到。
+    """
     env.seed_daily()
     env.set_intraday(intraday_frame("stay_below", FLAT_LEVEL, n_days=2))
     env.set_alerts(_alerts_on())
@@ -242,9 +251,86 @@ def test_sc003_persisting_below_does_not_realert(env):
     second = env.run()          # 同一交易日再次輪詢
     second_count = len(_ma_msgs(second))
 
+    assert first_count == 5, f"當日開盤的跳空跌破應於首輪通知（五條線），實際 {first_count}"
     assert second_count == 0, "持續低於均線期間不得重複通知"
-    # 末根已在均線下方且前一根亦在下方 → 本身就不構成穿越
-    assert first_count == 0, "前值已在下方時不應觸發（穿越是事件、非狀態）"
+
+
+# ---------------------------------------------------------------------------
+# 2026-12：輪詢盲點修正——掃描當日全部已收盤 5 分 K，不只最後兩根
+# ---------------------------------------------------------------------------
+# 排程每 30 分鐘一輪，只比最後兩根等於只看每輪的最後 5 分鐘；
+# 其餘時段的跌破到下一輪時前值已在下方，永遠不會推。
+
+def _two_day_frame(day2_closes):
+    """前一日全程在均線之上（105），當日依 day2_closes。"""
+    day1 = [FLAT_LEVEL + 5.0] * BARS_PER_DAY_5M
+    assert len(day2_closes) == BARS_PER_DAY_5M
+    idx = intraday_index(2)
+    return frame_from_closes(day1 + list(day2_closes), idx)
+
+
+def _ma_msg_for(mgr, label):
+    msgs = [msg for msg in _ma_msgs(mgr) if f"跌破{label}" in msg]
+    assert len(msgs) == 1, f"跌破{label}應恰有一則，實際 {len(msgs)}"
+    return msgs[0]
+
+
+def test_cross_earlier_in_session_is_caught(env):
+    """盲點本身：當日第 20 根跌破、最後兩根都在下方 → 仍須通知。"""
+    above, below = FLAT_LEVEL + 5.0, FLAT_LEVEL - 5.0
+    frame = _two_day_frame([above] * 20 + [below] * (BARS_PER_DAY_5M - 20))
+    env.seed_daily()
+    env.set_intraday(frame)
+    env.set_alerts(_alerts_on())
+
+    mgr = env.run()
+
+    assert len(_ma_msgs(mgr)) == 5
+    msg = _ma_msg_for(mgr, "月線")
+    cross_time = frame.index[BARS_PER_DAY_5M + 20]
+    assert f"時間: {cross_time}\n" in msg, "時間欄須為跌破那根的時間，不是偵測當下"
+    assert f"價格: {below:.2f}\n" in msg
+    # 跌破棒不是最新棒 → 另附現價，讓收件者知道現在價位
+    assert f"\n現價: {below:.2f}（{frame.index[-1]}）" in msg
+
+
+def test_cross_then_recover_still_alerts_with_current_price(env):
+    """跌破後又站回：事件仍成立；訊息同時呈現跌破價與現價。"""
+    above, below = FLAT_LEVEL + 5.0, FLAT_LEVEL - 5.0
+    day2 = [above] * 20 + [below] * 10 + [above] * (BARS_PER_DAY_5M - 30)
+    frame = _two_day_frame(day2)
+    env.seed_daily()
+    env.set_intraday(frame)
+    env.set_alerts(_alerts_on(weekly=True, monthly=True, quarterly=False,
+                              half_yearly=False, yearly=False))
+
+    msg = _ma_msg_for(env.run(), "月線")
+
+    assert f"價格: {below:.2f}\n" in msg
+    assert f"\n現價: {above:.2f}（{frame.index[-1]}）" in msg
+
+
+def test_cross_on_previous_day_does_not_alert_today(env):
+    """前一日盤中已跌破、當日全程在下方 → 當日沒有穿越事件，不通知。"""
+    above, below = FLAT_LEVEL + 5.0, FLAT_LEVEL - 5.0
+    day1 = [above] * 20 + [below] * (BARS_PER_DAY_5M - 20)
+    day2 = [below] * BARS_PER_DAY_5M
+    frame = frame_from_closes(day1 + day2, intraday_index(2))
+    env.seed_daily()
+    env.set_intraday(frame)
+    env.set_alerts(_alerts_on())
+
+    assert len(_ma_msgs(env.run())) == 0
+
+
+def test_cross_on_latest_bar_keeps_original_message(env):
+    """跌破就在最新棒（修正前唯一抓得到的情形）→ 訊息與修正前逐字相同，不附現價行。"""
+    env.seed_daily()
+    env.set_intraday(intraday_frame("cross_below", FLAT_LEVEL, n_days=2))
+    env.set_alerts(_alerts_on())
+
+    msg = _ma_msg_for(env.run(), "月線")
+    assert "\n現價:" not in msg
 
 
 def test_sc004_same_day_oscillation_alerts_at_most_once(env):
@@ -554,3 +640,96 @@ def test_sc012_status_rows_mark_insufficient_data(env):
         assert by_line[name]["ma"] is None, f"{name} 資料不足時 ma 必須為 None"
         assert by_line[name]["position"] is None
         assert by_line[name]["deviation"] is None
+
+
+# ---------------------------------------------------------------------------
+# EMA（2026-12 擴充）：只進「均線現況」區塊，不是觸發線
+# ---------------------------------------------------------------------------
+
+def _alerts_with_ema(spans=(20, 200), **overrides):
+    cfg = _alerts_on(**overrides)
+    cfg.ema_spans = list(spans)
+    return cfg
+
+
+def test_snapshot_lists_ema_when_configured(env):
+    """日線 300 根：EMA20（需 60 根）可算，EMA200（需 600 根）標示資料不足。"""
+    env.seed_daily(n=300)
+    env.set_alerts(_alerts_with_ema())
+
+    mgr = env.run()
+
+    assert mgr.messages, "本情境應至少產生一則推播，否則測試失去鑑別力"
+    for msg in mgr.messages:
+        assert ma_lines.SNAPSHOT_NOTE_WITH_EMA in msg
+        assert "EMA20: 100.00" in msg
+        assert f"EMA200: {ma_lines.INSUFFICIENT_LABEL}" in msg
+
+
+def test_ema_is_display_only_and_never_triggers(env):
+    """
+    SMA 各線全關、只開 EMA：價格跌破 EMA 也**不得**發出跌破通知——
+    EMA 只供參考價位顯示，避免與同週期 SMA 的跌破通知重複。
+    但結構告警的尾端仍附現況區塊（只列 EMA）。
+    """
+    env.seed_daily(n=300)
+    sma_off = dict(weekly=False, monthly=False, quarterly=False,
+                   half_yearly=False, yearly=False)
+    env.set_alerts(_alerts_with_ema(spans=(20,), **sma_off))
+
+    env.set_intraday(intraday_frame("cross_below", FLAT_LEVEL, n_days=2))
+    env.run()
+    assert _ma_alert_types(env.sent_rows()) == set(), "EMA 不得產生跌破通知"
+
+    env.set_intraday(trending_intraday_frame(n_days=3))
+    mgr = env.run()
+    assert mgr.messages, "本情境應至少產生一則結構告警"
+    for msg in mgr.messages:
+        assert "EMA20: 100.00" in msg
+        assert "月線" not in msg
+
+
+def test_ema_respects_master_switch(env, monkeypatch):
+    """總開關關閉時，就算設定了 EMA 也完全短路：不讀日線表、訊息不帶 EMA。"""
+    calls = []
+    import db_security
+    real = db_security.safe_load_db_data
+    monkeypatch.setattr(db_security, "safe_load_db_data",
+                        lambda db, table: calls.append(table) or real(db, table))
+
+    env.seed_daily()
+    env.set_alerts(MaAlertConfig(ema_spans=[20]))      # 總開關預設關閉
+    mgr = env.run()
+
+    assert calls == []
+    assert all("EMA" not in msg for msg in mgr.messages)
+    assert m.build_sample_ma_snapshot() == ""
+
+
+def test_test_alert_sample_includes_ema(env):
+    """`--test-alert` 樣本要帶 EMA 行，實機才驗得到新行的排版。"""
+    env.set_alerts(_alerts_with_ema())
+    block = m.build_sample_ma_snapshot()
+    assert ma_lines.SNAPSHOT_NOTE_WITH_EMA in block
+    assert "EMA20: " in block and "EMA200: " in block
+    assert "非真實行情" in block
+
+
+@pytest.mark.parametrize("spans", [[1], [0], [20, 20]])
+def test_config_rejects_bad_ema_spans(spans):
+    from pydantic import ValidationError
+    with pytest.raises(ValidationError):
+        MaAlertConfig(ema_spans=spans)
+
+
+def test_ema_spans_default_empty_and_sorted_when_enabled():
+    assert MaAlertConfig().ema_spans == []
+    assert MaAlertConfig(ema_spans=[20]).enabled_ema_spans() == []      # 總開關關
+    on = MaAlertConfig(ma_alerts_enabled=True, ema_spans=[200, 20])
+    assert on.enabled_ema_spans() == [20, 200]
+
+
+def test_shipped_config_shows_ema_20_and_200():
+    """部署設定（使用者 2026-12-03 選定）：EMA20／EMA200，與儀表板 K 線圖一致。"""
+    from config.config import load_config
+    assert load_config().alerts.enabled_ema_spans() == [20, 200]

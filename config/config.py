@@ -530,11 +530,33 @@ class MaAlertConfig(BaseModel):
     yearly: MaLineConfig = Field(
         default_factory=lambda: MaLineConfig(period=240), description="年線"
     )
+    # 2026-12 擴充：EMA **只進「均線現況」區塊（顯示用），不是觸發線**——
+    # 同週期的 EMA 與 SMA 很接近，再加跌破推播等於同一天兩則幾乎相同的通知。
+    # 受同一個總開關管；schema 預設空（新增的顯示內容不應在使用者未要求時出現）。
+    ema_spans: List[int] = Field(
+        default_factory=list,
+        description="附在均線現況區塊的 EMA span（日線根數），例如 [20, 200]；空＝不顯示"
+    )
     # spec 015：推播訊號的事後表現追蹤（觀察層，與通知偏好同層、與策略參數分離）
     outcome_tracking: OutcomeTrackingConfig = Field(
         default_factory=OutcomeTrackingConfig,
         description="推播訊號的事後表現追蹤（spec 015 A 段，預設關閉）"
     )
+
+    @model_validator(mode="after")
+    def _check_ema_spans(self):
+        bad = [s for s in self.ema_spans if s < 2]
+        if bad:
+            raise ValueError(f"alerts.ema_spans 每個 span 須 >= 2（得到 {bad}）")
+        if len(set(self.ema_spans)) != len(self.ema_spans):
+            raise ValueError(f"alerts.ema_spans 不得重複（得到 {self.ema_spans}）")
+        return self
+
+    def enabled_ema_spans(self) -> List[int]:
+        """回傳要顯示的 EMA span（短→長）；總開關關閉時回傳空 list。"""
+        if not self.ma_alerts_enabled:
+            return []
+        return sorted(self.ema_spans)
 
     def enabled_periods(self) -> Dict[str, int]:
         """回傳已啟用之線別 → 週期；總開關關閉時回傳空 dict（呼叫端據此短路）。"""
