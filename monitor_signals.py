@@ -253,6 +253,31 @@ def select_closed_bar_indices(bar_times: pd.DatetimeIndex,
     return -1, -2
 
 
+def session_window(df: pd.DataFrame, latest_idx: int) -> pd.DataFrame:
+    """
+    均線穿越的掃描窗口：最新已收盤棒**所屬交易日**的全部已收盤棒，外加其前一根。
+
+    為何不是只取 latest/prev 兩根（2026-12 修正）：雲端排程每 30 分鐘一輪，
+    兩根比較只涵蓋每輪最後 5 分鐘，其餘時段的跌破永遠漏推。
+
+    窗口邊界的理由：
+      - 多帶的前一根（通常是前一交易日最後一根）是開盤跳空跌破的前值——
+        沿用 spec 014 research D2「跳空跌破必須抓到」的要求。
+      - 不跨到更早的交易日：均線由「截至前一交易日」的日線算出，同一交易日內
+        為常數，但換日就變了；拿今天的均線去判昨天的棒是錯的。
+      - 只到 `latest_idx` 為止：其後若有進行中的棒，不得參與判定（repaint 防禦，
+        同 `select_closed_bar_indices`）。
+
+    `latest_idx` 可為負數位置索引（`select_closed_bar_indices` 的回傳值）。
+    """
+    pos = latest_idx % len(df)
+    closed = df.iloc[:pos + 1]
+    day = closed.index[-1].normalize()
+    in_day = closed.index.normalize() == day
+    first = int(in_day.argmax())        # 索引遞增 → 當日棒連續位於尾端
+    return closed.iloc[max(first - 1, 0):]
+
+
 def instrument_label(ticker: str, instrument=None) -> str:
     """推播訊息裡的標的顯示名。
 
@@ -475,7 +500,8 @@ def check_new_signals(ticker: str, alert_mgr: AlertManager, instrument=None):
                           latest_bar=latest_bar, prev_bar=prev_bar,
                           latest_time=latest_time, is_futures=is_futures,
                           mock_prefix=mock_prefix, intraday_note=intraday_note,
-                          recorder=recorder, ma_ctx=ma_ctx)
+                          recorder=recorder, ma_ctx=ma_ctx,
+                          session_bars=session_window(df, latest_idx))
 
     # spec 015：本輪紀錄一次寫回（單次檔案 I/O）。總開關關閉時為 no-op。
     recorder.flush()
@@ -507,7 +533,8 @@ def build_ma_context(ticker, instrument, *, latest_time, is_futures: bool,
     **比較價／乖離基準**為呼叫端傳入的 5 分線已收盤棒收盤價。
     """
     periods = cfg.alerts.enabled_periods()
-    if not periods:
+    ema_spans = cfg.alerts.enabled_ema_spans()
+    if not periods and not ema_spans:
         return None
 
     if is_futures:
@@ -537,22 +564,32 @@ def build_ma_context(ticker, instrument, *, latest_time, is_futures: bool,
     daily_close = daily_close[daily_close.index.normalize() < today]
 
     ma_set = ma_lines.compute_ma_set(daily_close, periods)
+    # EMA 與 SMA 共用同一份日線快照（每輪只讀一次的理由同上）；
+    # 只進現況區塊，刻意不放進 ma_set——後者是跌破判定的輸入。
+    ema_set = ma_lines.compute_ema_set(daily_close, ema_spans)
     return {
         "periods": periods,
         "ma_set": ma_set,
-        "snapshot": ma_lines.format_ma_snapshot(ma_set, periods, price),
+        "ema_set": ema_set,
+        "snapshot": ma_lines.format_ma_snapshot(ma_set, periods, price, ema_set),
     }
 
 
 def check_ma_touch_alerts(ticker, alert_mgr, instrument, *,
                           latest_bar, prev_bar, latest_time,
                           is_futures: bool, mock_prefix: str, intraday_note: str,
-                          recorder=None, ma_ctx=_MA_CTX_UNSET):
+                          recorder=None, ma_ctx=_MA_CTX_UNSET, session_bars=None):
     """
     均線觸價通知（spec 014）：股價向下穿越週／月／季／半年／年線時推播。
 
     均線值與「均線現況」區塊由 `build_ma_context` 提供；呼叫端已建好時以
     `ma_ctx` 傳入（`check_new_signals` 的路徑），未提供則自行建立。
+
+    穿越判定掃描 `session_bars`（`session_window` 的產物：當日全部已收盤棒＋
+    前一根），不只最後兩根——見 `session_window` 的 2026-12 修正說明。
+    未提供時退回 [prev_bar, latest_bar] 兩根（相容直接呼叫的舊用法）。
+    訊息的時間／價格／乖離取**跌破那根**；跌破棒不是最新棒時另附「現價」行，
+    跌破就在最新棒時訊息與修正前逐字相同。
 
     去重粒度為「每標的每線每**交易日**至多一則」——`bar_time` 填交易日而非
     K 線時間戳。這與六種結構告警（填 K 線時間戳、每根至多一則）**刻意不同**：
@@ -579,32 +616,38 @@ def check_ma_touch_alerts(ticker, alert_mgr, instrument, *,
     ma_set = ma_ctx["ma_set"]
     ma_note = ma_ctx["snapshot"]
 
-    triggered = ma_lines.detect_cross_below(
-        prev_price=float(prev_bar['close']),
-        curr_price=float(latest_bar['close']),
-        ma_set=ma_set,
-    )
+    if session_bars is None:
+        session_bars = pd.DataFrame([prev_bar, latest_bar])
+
+    crosses = ma_lines.find_cross_below_bars(session_bars['close'], ma_set)
 
     trade_date = pd.Timestamp(latest_time).date()
     price = float(latest_bar['close'])
 
-    for name in ma_lines.ordered_line_names({k: periods[k] for k in triggered}):
+    for name in ma_lines.ordered_line_names({k: periods[k] for k in crosses}):
         ma_value = ma_set[name]
         alert_type = ma_lines.alert_type_for(name)
+        cross_time = crosses[name]
+        cross_bar = session_bars.loc[cross_time]
+        cross_price = float(cross_bar['close'])
         # spec 015：偵測當下即記錄（**在去重判定之前**，FR-001）。
         # timeframe 標 daily：其 bar_time 為交易日、去重粒度亦為每日一則
         # （與六種結構告警的每根一則刻意不同，見本函式 docstring）。
-        recorder.record(ticker, trade_date, alert_type, "daily", latest_bar)
+        # 記錄的是跌破那根——修正前跌破棒恆為最新棒，語意不變。
+        recorder.record(ticker, trade_date, alert_type, "daily", cross_bar)
         # bar_time 填交易日 → 既有主鍵天然保證「每標的每線每日至多一則」
         if is_alert_already_sent(ticker, trade_date, alert_type):
             continue
-        dev = ma_lines.deviation_pct(price, ma_value)
+        dev = ma_lines.deviation_pct(cross_price, ma_value)
         label = ma_lines.line_label(name)
+        # 跌破發生在較早的棒（輪詢之間）時，收件者需要知道「現在」在哪；
+        # 跌破就在最新棒時不加這行，訊息與修正前逐字相同。
+        now_line = "" if cross_time == latest_time else f"現價: {price:.2f}（{latest_time}）\n"
         # 「{label} ({period} 日)」與「乖離:」兩欄標示**觸發的是哪條線**，
         # 與尾端全線現況區塊為主從關係——現況區塊刻意不使用同樣字樣。
-        msg = (f"<b>【跌破{label}】</b>\n標的: {inst_label}\n時間: {latest_time}\n"
-               f"價格: {price:.2f}\n{label} ({periods[name]} 日): {ma_value:.2f}\n"
-               f"乖離: {dev:+.2%}\n"
+        msg = (f"<b>【跌破{label}】</b>\n標的: {inst_label}\n時間: {cross_time}\n"
+               f"價格: {cross_price:.2f}\n{label} ({periods[name]} 日): {ma_value:.2f}\n"
+               f"乖離: {dev:+.2%}\n{now_line}"
                f"說明: 股價向下觸及或跌破{label}，請評估後續。")
         if alert_mgr.send_alert(mock_prefix + msg + ma_note + intraday_note):
             mark_alert_as_sent(ticker, trade_date, alert_type)
@@ -625,16 +668,19 @@ def build_sample_ma_snapshot() -> str:
     import ma_lines
 
     periods = cfg.alerts.enabled_periods()
-    if not periods:
+    ema_spans = cfg.alerts.enabled_ema_spans()
+    if not periods and not ema_spans:
         return ""
 
-    # 固定樣本：比較價 100，各線依序略低於它（乖離由 +1% 遞增至 +5%），
-    # 使五條線的數值互不相同，排版錯位時一眼看得出來。
+    # 固定樣本：比較價 100，各線依序略低於它（乖離由 +1% 起逐線遞增），
+    # 使每條線（含 EMA）的數值互不相同，排版錯位時一眼看得出來。
     price = 100.0
     ordered = ma_lines.ordered_line_names(periods)
     ma_set = {name: price / (1 + 0.01 * (i + 1)) for i, name in enumerate(ordered)}
+    ema_set = {span: price / (1 + 0.01 * (len(ordered) + i + 1))
+               for i, span in enumerate(ema_spans)}
 
-    return (ma_lines.format_ma_snapshot(ma_set, periods, price)
+    return (ma_lines.format_ma_snapshot(ma_set, periods, price, ema_set)
             + "\n（上方為固定樣本值，非真實行情——本訊息僅測試推播管道與排版）")
 
 

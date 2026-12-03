@@ -106,6 +106,8 @@ python monitor_signals.py --once   # 單次訊號檢測與推播
   期貨**不附**現況區塊（FR-010 的延伸：back-adjust 後價位語意不可靠，
   放進訊息比不放更糟）。總開關 `alerts.ma_alerts_enabled` schema 預設關閉，
   **`config.yaml` 已依使用者要求開啟**；它同時管穿越推播與現況區塊。
+  2026-12-03：現況區塊加 **EMA20/200**（`alerts.ema_spans`，**只顯示、不觸發**）；
+  穿越判定改掃**當日全部已收盤 5 分 K**（30 分鐘排程下只比最後兩根會漏推），見 research D2 附記／D6。
   **訊號事後表現追蹤**（spec 015 A 段）：`alert_outcomes.py`（觀察層純函式＋
   JSONL 儲存層）＋ `alert_log/YYYY-MM.jsonl`（**進版本庫**，不可再生成之原始觀察，
   故不 gitignore）。偵測當下即落一列（**在去重判定之前**——沿用

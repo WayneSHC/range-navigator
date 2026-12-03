@@ -7,8 +7,10 @@ TrendPoint - 均線觸價通知的純函式元件 (spec 014)。
 
 本模組提供的**無狀態純函式**：
 
-1. `compute_ma_set`：由日線收盤價計算週／月／季／半年／年線（簡單移動平均）。
-2. `detect_cross_below`：判定比較價是否**向下穿越**某條均線。
+1. `compute_ma_set`：由日線收盤價計算週／月／季／半年／年線（簡單移動平均）；
+   `compute_ema_set`：EMA（2026-12 擴充，**只供現況區塊顯示，不是觸發線**）。
+2. `detect_cross_below`：判定比較價是否**向下穿越**某條均線；
+   `find_cross_below_bars` 以同一判定式掃描整段收盤價（監控端用它）。
 3. `format_ma_snapshot`：產生附在每則推播尾端的「均線現況」文字區塊。
 
 刻意與 `ladder_system.py` 分離的理由：那是「交易訊號的指標組裝入口」，
@@ -20,7 +22,7 @@ TrendPoint - 均線觸價通知的純函式元件 (spec 014)。
 不讀 config、不做 I/O，故可獨立單元測試。
 """
 
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, Hashable, List, Optional, Sequence
 
 import pandas as pd
 
@@ -66,6 +68,39 @@ def compute_ma_set(daily_close: pd.Series,
     return result
 
 
+# EMA 資料充足門檻＝span 的倍數。起點權重在 k 根後約剩 exp(-2k/(N+1))：
+# k=N 時仍約 13%（數值明顯取決於序列從哪天開始），k=3N 時約 0.25%。
+EMA_WARMUP_MULTIPLIER = 3
+
+
+def compute_ema_set(daily_close: pd.Series,
+                    spans: Sequence[int]) -> Dict[int, Optional[float]]:
+    """
+    由**已收盤**日線收盤價計算各 span 的指數移動平均 (EMA)，2026-12 擴充。
+
+    **只供「均線現況」區塊顯示，不是觸發線**——回傳值刻意以 span（int）為鍵、
+    與 `compute_ma_set` 的線別字串分開，使它無法被誤傳進 `detect_cross_below`。
+
+    公式與儀表板 K 線圖相同（`ladder_system.calculate_ema`：
+    `ewm(span, adjust=False)`），由 `tests/test_ma_lines.py` 綁住；本模組不
+    import `ladder_system`（單向依賴，見模組 docstring），故此處另寫一份。
+
+    資料不足（< `EMA_WARMUP_MULTIPLIER` × span 根）回傳 None，理由同
+    `compute_ma_set`：誤報比漏報更糟。門檻比 SMA 長，是因為 EMA 的值取決於
+    序列起點，根數剛好等於 span 時仍不可信。
+    """
+    n = len(daily_close)
+    result: Dict[int, Optional[float]] = {}
+
+    for span in spans:
+        if n < EMA_WARMUP_MULTIPLIER * span:
+            result[span] = None
+            continue
+        result[span] = float(daily_close.ewm(span=span, adjust=False).mean().iloc[-1])
+
+    return result
+
+
 def detect_cross_below(prev_price: float,
                        curr_price: float,
                        ma_set: Dict[str, Optional[float]]) -> List[str]:
@@ -98,6 +133,41 @@ def detect_cross_below(prev_price: float,
             triggered.append(name)
 
     return triggered
+
+
+def find_cross_below_bars(closes: pd.Series,
+                          ma_set: Dict[str, Optional[float]]) -> Dict[str, Hashable]:
+    """
+    掃描整段收盤價，回傳每條**曾被向下穿越**的線 → 最近一次穿越那根的索引標籤。
+
+    逐對套用 `detect_cross_below`（判定式與單對比較完全相同），只是不再只看
+    最後一對。為何需要（2026-12 修正）：雲端排程每 30 分鐘一輪，若只比最後
+    兩根已收盤 K，等於只看每輪的最後 5 分鐘；其餘時段的跌破到下一輪時前值
+    已在下方，條件永不成立而漏推。
+
+    參數:
+        closes: 收盤價序列（時序遞增）。**呼叫端決定窗口**——監控端傳入
+            「前一交易日最後一根＋當日全部已收盤棒」：多帶的那一根是開盤跳空
+            跌破的前值（同 research D2 的理由），且均線在同一交易日內為常數，
+            故窗口不得跨到更早的交易日（那幾天的均線值不同）。
+        ma_set: 同 `detect_cross_below`；值為 None 之線略過。
+
+    回傳:
+        {線別: 穿越棒的索引標籤}。同一線多次穿越時取**最近一次**——
+        最接近推播當下，也最可能與收件者此刻看到的價位一致。首根沒有前值，
+        不構成穿越；空序列或單根序列回傳空 dict。
+
+    事件語意不變：跌破後又站回，事件仍成立（是否通知由呼叫端的每日去重決定）。
+    """
+    found: Dict[str, Hashable] = {}
+    values = closes.tolist()
+    labels = closes.index
+
+    for i in range(1, len(values)):
+        for name in detect_cross_below(values[i - 1], values[i], ma_set):
+            found[name] = labels[i]     # 後者覆寫前者 → 保留最近一次
+
+    return found
 
 
 def deviation_pct(price: float, ma: Optional[float]) -> Optional[float]:
@@ -151,6 +221,13 @@ SNAPSHOT_HEADER = "── 均線現況 ──"
 # 說明行。刻意**不含**「乖離:」字樣：既有的跌破通知以該欄位標示「觸發的是哪條
 # 線」，若現況區塊也出現同樣字樣，兩者在訊息裡就分不出主從。
 SNAPSHOT_NOTE = "（日線 SMA，截至前一交易日；括號為現價乖離）"
+# 區塊含 EMA 時改用此行；未設定 EMA 時沿用上一行，區塊逐字與擴充前相同。
+SNAPSHOT_NOTE_WITH_EMA = "（日線 SMA／EMA，截至前一交易日；括號為現價乖離）"
+
+
+def ema_label(span: int) -> str:
+    """EMA 的顯示名稱。刻意不用「月線」等俗名——那專指 SMA，混用會讓兩者分不清。"""
+    return f"EMA{span}"
 
 # 資料不足之線的顯示文字。**不得**顯示空白或 0——後者會與「價格恰在均線上」
 # 混淆（同 FR-013 對儀表板現況表的要求）。
@@ -159,7 +236,8 @@ INSUFFICIENT_LABEL = "資料不足"
 
 def format_ma_snapshot(ma_set: Dict[str, Optional[float]],
                        periods: Dict[str, int],
-                       price: float) -> str:
+                       price: float,
+                       ema_set: Optional[Dict[int, Optional[float]]] = None) -> str:
     """
     產生可直接附在推播訊息尾端的「均線現況」文字區塊。
 
@@ -171,10 +249,12 @@ def format_ma_snapshot(ma_set: Dict[str, Optional[float]],
         ma_set: `compute_ma_set` 的輸出（線別 → 均線值或 None）。
         periods: {線別: 週期根數}；**呈現順序由此決定**（短→長）。
         price: 比較價（5 分線已收盤棒的收盤價），用於計算乖離。
+        ema_set: `compute_ema_set` 的輸出（span → EMA 值或 None），列在 SMA
+            各線之後、依 span 由短到長。None 或空 dict 時區塊逐字與擴充前相同。
 
     回傳:
         以兩個換行起首的區塊字串，可直接串接於訊息之後；
-        `periods` 為空（總開關關閉或全線關閉）時回傳**空字串**——
+        `periods` 與 `ema_set` 皆為空（總開關關閉或全線關閉）時回傳**空字串**——
         呼叫端無條件串接即可，不需自行判斷。
 
     資料不足之線顯示「資料不足」而非略過：漏掉一行會讓使用者以為那條線
@@ -182,19 +262,22 @@ def format_ma_snapshot(ma_set: Dict[str, Optional[float]],
 
     本函式不做 I/O、不讀 config，格式化以外不含任何判定邏輯。
     """
-    if not periods:
+    ema_set = ema_set or {}
+    if not periods and not ema_set:
         return ""
 
-    lines = [SNAPSHOT_HEADER, SNAPSHOT_NOTE]
-    for name in ordered_line_names(periods):
-        label = f"{line_label(name)} ({periods[name]} 日)"
-        ma = ma_set.get(name)
-        if ma is None:
-            lines.append(f"{label}: {INSUFFICIENT_LABEL}")
-            continue
-        dev = deviation_pct(price, ma)
+    def _row(label: str, value: Optional[float]) -> str:
+        if value is None:
+            return f"{label}: {INSUFFICIENT_LABEL}"
+        dev = deviation_pct(price, value)
         dev_text = "" if dev is None else f"（{dev:+.2%}）"
-        lines.append(f"{label}: {ma:.2f}{dev_text}")
+        return f"{label}: {value:.2f}{dev_text}"
+
+    lines = [SNAPSHOT_HEADER, SNAPSHOT_NOTE_WITH_EMA if ema_set else SNAPSHOT_NOTE]
+    for name in ordered_line_names(periods):
+        lines.append(_row(f"{line_label(name)} ({periods[name]} 日)", ma_set.get(name)))
+    for span in sorted(ema_set):
+        lines.append(_row(ema_label(span), ema_set[span]))
 
     return "\n\n" + "\n".join(lines)
 

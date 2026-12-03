@@ -57,6 +57,20 @@ if latest_bar['close'] > latest_bar['upper_price'] and prev_bar['close'] <= prev
 - **前值取「上次判定時的價格」（需持久化）**：否決。需要新增狀態表，
   而 5 分線序列本身已提供前值，零成本。
 
+**附記（2026-12-03，判定窗口由兩根改為當日全段）**：本決策假設「每根 5 分 K
+都會被輪詢到」，但雲端排程是每 30 分鐘一輪（`alert_scheduler.yml`），只比
+latest/prev 兩根等於只看每輪最後 5 分鐘——其餘時段的跌破到下一輪時前值已在
+下方，永不觸發。實測佐證：9/1 開啟週線後三個月，5 日線跌破只記到 4 次。
+改為掃描 `monitor_signals.session_window` 的窗口（當日全部已收盤棒＋前一根），
+判定式不變（`ma_lines.find_cross_below_bars` 逐對套用 `detect_cross_below`）。
+仍不需持久化狀態：均線在同一交易日內為常數、去重本就是每線每日一則，
+重掃整段不會重推。上方 D2 的兩點理由（跳空跌破、與三關價同源）都保留——
+多帶的前一根即跳空的前值。窗口不跨日（換日均線即改變）。
+訊息的時間／價格／乖離改取**跌破那根**；跌破棒非最新棒時另附「現價」行，
+跌破就在最新棒時訊息逐字不變。原測試 `test_sc003` 斷言「開盤跳空跌破後
+持續低於 → 首輪 0 則」，那是把盲點寫成規格，已改為首輪通知、次輪不重推。
+已知殘餘：當日最後一輪排程之後才收盤的棒不在任何窗口內（隔日窗口不含前日）。
+
 ---
 
 ## D3：新參數放 `alerts` 區塊，不放 `SingleStrategyParams`
@@ -132,6 +146,29 @@ long_ma = df['close'].rolling(window=ma_period, min_periods=1).mean().shift(1)
 **Alternatives considered**:
 - **填 5 分線時間戳**：否決。同一天內反覆穿越會發多則，正是 FR-005 要防的。
 - **新增獨立的去重表**：否決。既有機制已足夠，新增表是純粹的複雜度淨增。
+
+---
+
+## D6：EMA 只進現況區塊，不作觸發線（2026-12-03 擴充）
+
+**Decision**: `alerts.ema_spans`（部署值 `[20, 200]`）只附在「均線現況」區塊，
+不產生跌破通知；受同一個總開關 `ma_alerts_enabled` 管，schema 預設空。
+
+**Rationale**:
+- 同週期 EMA 與 SMA 很接近，再加跌破推播等於同一天兩則近乎相同的通知。
+- 20／200 與儀表板 K 線圖的 EMA 相同；公式同 `ladder_system.calculate_ema`
+  （`ewm(span, adjust=False)`），由 `tests/test_ma_lines.py` 綁住防漂移
+  （`ma_lines` 不 import `ladder_system`，單向依賴不變）。
+- 資料充足門檻為 **3×span** 根日線（`EMA_WARMUP_MULTIPLIER`），不是 span：
+  起點權重在 k 根後約剩 exp(-2k/(N+1))，k=N 仍約 13%，k=3N 約 0.25%。
+  理由同 D4——誤報比漏報更糟。
+- `compute_ema_set` 以 span（int）為鍵，與 `ma_set` 的線別字串分開存放，
+  使 EMA 無法被誤傳進穿越判定。
+- 未設定 EMA 時區塊逐字與擴充前相同（說明行仍為「日線 SMA」）。
+
+**Alternatives considered**:
+- **EMA 也作觸發線**：否決（重複推播，理由如上）；需要時另立需求。
+- **沿用 SMA 的 span 門檻**：否決（上市一年的股票會顯示一條不可信的 EMA200）。
 
 ---
 
